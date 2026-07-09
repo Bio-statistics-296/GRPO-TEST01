@@ -8,9 +8,17 @@ GRPO 训练脚本 — 用程序化验证器替代人工标注作为奖励信号�
   4. GRPO 用组内相对优势做梯度更新
 
 用法:
-    python train/grpo_train.py                                    # 默认配置
-    python train/grpo_train.py --sft_checkpoint outputs/sft/lora_adapter  # 从 SFT 继续
-    python train/grpo_train.py --model Qwen/Qwen3-8B --skip_sft   # 跳过 SFT 直接 GRPO
+    # 自动从 ModelScope 下载（默认，国内快）
+    python train/grpo_train.py
+
+    # 从 SFT checkpoint 继续训练
+    python train/grpo_train.py --sft_checkpoint outputs/sft/lora_adapter
+
+    # 跳过 SFT，直接对基座做 GRPO
+    python train/grpo_train.py --skip_sft
+
+    # 从 HuggingFace 下载
+    python train/grpo_train.py --no_modelscope
 """
 
 import json
@@ -28,6 +36,59 @@ from trl import GRPOConfig, GRPOTrainer
 # 把项目根目录加入 path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from verifier import compute_reward
+
+
+# ============================================================
+# ModelScope 下载工具
+# ============================================================
+
+# HuggingFace 模型名 → ModelScope 模型 ID 映射
+MODELSCOPE_MAP = {
+    "unsloth/Qwen3-4B":      "Qwen/Qwen3-4B-Instruct",
+    "unsloth/Qwen3-8B":      "Qwen/Qwen3-8B-Instruct",
+    "Qwen/Qwen3-4B":         "Qwen/Qwen3-4B-Instruct",
+    "Qwen/Qwen3-8B":         "Qwen/Qwen3-8B-Instruct",
+    "Qwen/Qwen3-4B-Instruct": "Qwen/Qwen3-4B-Instruct",
+    "Qwen/Qwen3-8B-Instruct": "Qwen/Qwen3-8B-Instruct",
+}
+
+
+def download_from_modelscope(model_name: str, cache_dir: str = "./models") -> str:
+    """
+    从 ModelScope 下载模型，返回本地路径。
+
+    首次运行会下载（4B 模型约 8GB），之后缓存复用。
+    """
+    model_id = MODELSCOPE_MAP.get(model_name, model_name)
+
+    local_dir = os.path.join(cache_dir, model_id.replace("/", "--"))
+    lock_file = os.path.join(local_dir, ".download_done")
+
+    if os.path.exists(lock_file):
+        print(f"[ModelScope] 模型已缓存: {local_dir}")
+        return local_dir
+
+    print(f"[ModelScope] 正在从 ModelScope 下载 {model_id} ...")
+
+    try:
+        from modelscope import snapshot_download
+    except ImportError:
+        print("请先安装 modelscope: pip install modelscope")
+        raise
+
+    snapshot_download(
+        model_id,
+        cache_dir=cache_dir,
+        local_dir=local_dir,
+    )
+
+    # 标记下载完成
+    os.makedirs(local_dir, exist_ok=True)
+    with open(lock_file, "w") as f:
+        f.write("ok")
+
+    print(f"[ModelScope] 下载完成: {local_dir}")
+    return local_dir
 
 
 # ============================================================
@@ -72,8 +133,14 @@ def apply_chat_template(prompt: str, tokenizer) -> str:
 # ============================================================
 
 def train(args):
+    # ---- 解析模型路径（ModelScope / 本地 / HF） ----
+    model_path = args.model
+    if args.modelscope:
+        model_path = download_from_modelscope(args.model, cache_dir=args.modelscope_dir)
+
     print(f"=== GRPO 训练 ===")
     print(f"模型: {args.model}")
+    print(f"本地路径: {model_path}")
     print(f"SFT checkpoint: {args.sft_checkpoint}")
     print(f"数据: {args.data}")
     print(f"输出: {args.output}")
@@ -107,7 +174,7 @@ def train(args):
     if args.sft_checkpoint and os.path.exists(args.sft_checkpoint):
         print(f"加载 SFT LoRA 适配器: {args.sft_checkpoint}")
         model, tokenizer = FastLanguageModel.from_pretrained(
-            model_name=args.model,
+            model_name=model_path,
             max_seq_length=args.max_seq_length,
             load_in_4bit=True,
             dtype=None,
@@ -118,7 +185,7 @@ def train(args):
     else:
         print("加载裸基座模型（无 SFT）")
         model, tokenizer = FastLanguageModel.from_pretrained(
-            model_name=args.model,
+            model_name=model_path,
             max_seq_length=args.max_seq_length,
             load_in_4bit=True,
             dtype=None,
@@ -225,8 +292,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="GRPO 强化学习训练")
 
     # 模型
-    parser.add_argument("--model", type=str, default="unsloth/Qwen3-8B",
+    parser.add_argument("--model", type=str, default="unsloth/Qwen3-4B",
                         help="基座模型")
+    parser.add_argument("--modelscope", action="store_true", default=True,
+                        help="从 ModelScope 下载模型（默认开启，国内快）")
+    parser.add_argument("--no_modelscope", action="store_false", dest="modelscope",
+                        help="从 HuggingFace 下载模型")
+    parser.add_argument("--modelscope_dir", type=str, default="./models",
+                        help="ModelScope 模型缓存目录")
     parser.add_argument("--sft_checkpoint", type=str, default="outputs/sft/lora_adapter",
                         help="SFT 的 LoRA 适配器路径（设为空则跳过 SFT）")
     parser.add_argument("--skip_sft", action="store_true",
@@ -239,11 +312,11 @@ if __name__ == "__main__":
                         help="仅使用 L3 数据（区分度最大）")
 
     # 生成
-    parser.add_argument("--num_generations", type=int, default=4,
-                        help="每个 prompt 生成的候选数 K")
-    parser.add_argument("--temperature", type=float, default=0.9,
-                        help="采样温度")
-    parser.add_argument("--max_prompt_length", type=int, default=1536,
+    parser.add_argument("--num_generations", type=int, default=8,
+                        help="每个 prompt 生成的候选数 K — 4090 24GB 显存充裕")
+    parser.add_argument("--temperature", type=float, default=1.0,
+                        help="采样温度 — 略高保证候选多样性")
+    parser.add_argument("--max_prompt_length", type=int, default=2048,
                         help="prompt 最大长度")
     parser.add_argument("--max_completion_length", type=int, default=1024,
                         help="completion 最大长度")
@@ -257,16 +330,16 @@ if __name__ == "__main__":
     # 训练
     parser.add_argument("--max_steps", type=int, default=500,
                         help="最大训练步数")
-    parser.add_argument("--lr", type=float, default=1e-5,
-                        help="GRPO 学习率（通常比 SFT 低一个数量级）")
+    parser.add_argument("--lr", type=float, default=2e-5,
+                        help="GRPO 学习率 — 4B 模型可以略高")
     parser.add_argument("--warmup_ratio", type=float, default=0.05,
                         help="warmup 比例")
-    parser.add_argument("--batch_size", type=int, default=1,
-                        help="每卡 batch size")
+    parser.add_argument("--batch_size", type=int, default=2,
+                        help="每卡 batch size — 4090 显存充裕")
     parser.add_argument("--grad_accum", type=int, default=4,
                         help="梯度累积步数")
-    parser.add_argument("--max_seq_length", type=int, default=3072,
-                        help="最大序列长度（prompt + completion）")
+    parser.add_argument("--max_seq_length", type=int, default=4096,
+                        help="最大序列长度 — 4B 显存充裕可以拉长")
 
     # GRPO 超参
     parser.add_argument("--beta", type=float, default=0.04,
